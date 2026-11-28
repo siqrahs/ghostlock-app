@@ -1,0 +1,73 @@
+name: Auto Sync Fork & Releases
+
+on:
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Force Sync Upstream Branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          git remote add upstream https://github.com/LSPosed/LSPrivilege.git
+          git fetch upstream main
+          
+          # Simpan sementara folder .github milikmu
+          cp -r .github /tmp/my_github_backup
+          
+          # Reset paksa branch main agar sama dengan upstream
+          git reset --hard upstream/main
+          
+          # Kembalikan folder .github milikmu
+          rm -rf .github
+          cp -r /tmp/my_github_backup .github
+          git add .github
+          git commit -m "chore: keep fork sync workflow" || true
+          
+          # Push paksa hanya branch main (tanpa --tags)
+          git push origin main --force
+
+      - name: Sync Latest GitHub Release & Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: LSPosed/LSPrivilege
+          FORK_REPO: ${{ github.repository }}
+        run: |
+          LATEST_TAG=$(gh release list --repo "$UPSTREAM_REPO" --limit 1 --json tagName -q '.[0].tagName')
+          
+          if [ -z "$LATEST_TAG" ]; then
+            echo "Tidak ada release di upstream."
+            exit 0
+          fi
+
+          if gh release view "$LATEST_TAG" --repo "$FORK_REPO" >/dev/null 2>&1; then
+            echo "Release $LATEST_TAG sudah ada di fork."
+            exit 0
+          fi
+
+          RELEASE_TITLE=$(gh release view "$LATEST_TAG" --repo "$UPSTREAM_REPO" --json name -q '.name')
+          RELEASE_NOTES=$(gh release view "$LATEST_TAG" --repo "$UPSTREAM_REPO" --json body -q '.body')
+
+          mkdir -p /tmp/release_assets
+          gh release download "$LATEST_TAG" --repo "$UPSTREAM_REPO" --dir /tmp/release_assets
+
+          # Buat release sekaligus membuat tag baru yang mengarah ke branch main fork
+          gh release create "$LATEST_TAG" /tmp/release_assets/* \
+            --repo "$FORK_REPO" \
+            --target main \
+            --title "${RELEASE_TITLE:-$LATEST_TAG}" \
+            --notes "$RELEASE_NOTES"
