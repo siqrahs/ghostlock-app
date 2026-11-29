@@ -2,7 +2,6 @@ name: Auto Sync Fork & Releases
 
 on:
   schedule:
-    # Berjalan otomatis setiap 2 jam sekali
     - cron: '0 */2 * * *'
   workflow_dispatch:
 
@@ -21,13 +20,13 @@ jobs:
 
       - name: Sync Upstream Commits (main)
         run: |
+          set -e
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
           git remote add upstream https://github.com/LSPosed/LSPrivilege.git
           git fetch upstream main
 
-          # Cek apakah commit main upstream sudah sama dengan commit induk di fork
           UPSTREAM_HEAD=$(git rev-parse upstream/main)
           LOCAL_PARENT=$(git rev-parse HEAD^ 2>/dev/null || echo "")
 
@@ -36,10 +35,64 @@ jobs:
             exit 0
           fi
 
-          # Simpan sementara folder .github milikmu (sycn.yml & post_telegram.sh)
-          cp -r .github /tmp/my_github_backup
+          # Simpan hanya file workflow & script milikmu
+          mkdir -p /tmp/keep_github/workflows /tmp/keep_github/scripts
+          cp .github/workflows/sycn.yml /tmp/keep_github/workflows/sycn.yml
+          [ -f .github/scripts/post_telegram.sh ] && cp .github/scripts/post_telegram.sh /tmp/keep_github/scripts/post_telegram.sh || true
 
-          # Salin persis seluruh commit & hash dari upstream/main
+          # Copy penuh seluruh commit & tree dari upstream/main
           git reset --hard upstream/main
 
-          # Kembalikan
+          # Kembalikan file milikmu saja tanpa merusak isi .github dari upstream
+          mkdir -p .github/workflows .github/scripts
+          cp /tmp/keep_github/workflows/sycn.yml .github/workflows/sycn.yml
+          [ -f /tmp/keep_github/scripts/post_telegram.sh ] && cp /tmp/keep_github/scripts/post_telegram.sh .github/scripts/post_telegram.sh || true
+
+          git add .github/workflows/sycn.yml
+          [ -f .github/scripts/post_telegram.sh ] && git add .github/scripts/post_telegram.sh || true
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: keep fork sync workflow"
+          fi
+
+          git push origin main --force
+          echo "Berhasil push commit terbaru ke origin/main."
+
+      - name: Sync Latest & Rolling Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: LSPosed/LSPrivilege
+          FORK_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          UPSTREAM_JSON=$(gh release list --repo "$UPSTREAM_REPO" --limit 1 --json tagName,publishedAt)
+          LATEST_TAG=$(echo "$UPSTREAM_JSON" | jq -r '.[0].tagName // empty')
+          UPSTREAM_DATE=$(echo "$UPSTREAM_JSON" | jq -r '.[0].publishedAt // empty')
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "Tidak ada release di upstream."
+            exit 0
+          fi
+
+          FORK_DATE=$(gh release view "$LATEST_TAG" --repo "$FORK_REPO" --json publishedAt -q '.publishedAt' 2>/dev/null || echo "")
+
+          if [ -n "$FORK_DATE" ] && [[ "$FORK_DATE" > "$UPSTREAM_DATE" ]]; then
+            echo "Release $LATEST_TAG di fork sudah versi terbaru."
+            exit 0
+          fi
+
+          if [ -n "$FORK_DATE" ]; then
+            gh release delete "$LATEST_TAG" --repo "$FORK_REPO" --yes --cleanup-tag || true
+          fi
+
+          RELEASE_TITLE=$(gh release view "$LATEST_TAG" --repo "$UPSTREAM_REPO" --json name -q '.name')
+          RELEASE_NOTES=$(gh release view "$LATEST_TAG" --repo "$UPSTREAM_REPO" --json body -q '.body')
+
+          mkdir -p /tmp/release_assets
+          gh release download "$LATEST_TAG" --repo "$UPSTREAM_REPO" --dir /tmp/release_assets
+
+          gh release create "$LATEST_TAG" /tmp/release_assets/* \
+            --repo "$FORK_REPO" \
+            --target main \
+            --title "${RELEASE_TITLE:-$LATEST_TAG}" \
+            --notes "$RELEASE_NOTES"
